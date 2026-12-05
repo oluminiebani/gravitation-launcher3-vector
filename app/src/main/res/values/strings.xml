@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gravitation</string>
+    <string name="app_desc">Shake-triggered gravity physics for Launcher3 (crDroid 12 / AOSP 16)</string>
+    <string name="xposed_description">Gravitation: shake to make Launcher3 icons, widgets, dock and top panel fall by phone tilt; shake again to smoothly restore.</string>
+    <string-array name="xposed_scope">
+        <item>com.android.launcher3</item>
+    </string-array>
+</resources>

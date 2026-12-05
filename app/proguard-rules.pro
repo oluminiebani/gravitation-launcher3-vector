@@ -1,0 +1,2 @@
+-keep class com.gravitation.launcher.GravitationHook { *; }
+-keep class com.gravitation.launcher.** { *; }
