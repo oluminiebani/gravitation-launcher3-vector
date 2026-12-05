@@ -92,6 +92,40 @@ public class GravitationHook implements IXposedHookLoadPackage {
                 GLog.e(TAG, "skip hook class " + clsName, t);
             }
         }
+        hookWorkspacePageChanges(lpparam);
+    }
+
+    private void hookWorkspacePageChanges(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> workspace = XposedHelpers.findClassIfExists("com.android.launcher3.Workspace", lpparam.classLoader);
+            if (workspace == null) return;
+            XC_MethodHook pageHook = new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof View)) return;
+                        Context ctx = ((View) param.thisObject).getContext();
+                        if (!(ctx instanceof Activity)) return;
+                        Activity a = asLauncherActivity(ctx);
+                        if (a == null) return;
+                        LauncherState s = stateFor(a);
+                        if (s != null) s.onPageSettled(a);
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "workspace page hook error", t);
+                    }
+                }
+            };
+            // AOSP/Launcher3 variants
+            for (String m : new String[]{"onPageEndTransition", "snapToPage", "onPageEndMoving"}) {
+                try {
+                    XposedBridge.hookAllMethods(workspace, m, pageHook);
+                } catch (Throwable ignored) {
+                }
+            }
+            GLog.i(TAG, "hooked Workspace page change methods");
+        } catch (Throwable t) {
+            GLog.e(TAG, "hookWorkspacePageChanges failed", t);
+        }
     }
 
     private void hookActivityLifecycle(final XC_LoadPackage.LoadPackageParam lpparam) {
@@ -412,6 +446,14 @@ public class GravitationHook implements IXposedHookLoadPackage {
             if (shakeDetector != null && sensorManager != null) {
                 shakeDetector.register(sensorManager);
             }
+            if (gravityEngine != null && gravityEngine.isActive()) {
+                maybeRefreshTargetsForActiveGravity(activity);
+            }
+        }
+
+        synchronized void onPageSettled(Activity activity) {
+            if (gravityEngine == null || !gravityEngine.isActive()) return;
+            maybeRefreshTargetsForActiveGravity(activity);
         }
 
         synchronized void onPause() {
@@ -504,17 +546,23 @@ public class GravitationHook implements IXposedHookLoadPackage {
                 List<View> workspaces = findViewsByClassNames(root, WORKSPACE_CLASSES);
                 List<View> hotseats = findViewsByClassNames(root, HOTSEAT_CLASSES);
                 List<View> qsbs = findViewsByClassNames(root, QSB_CONTAINER_CLASSES);
+                List<View> cellLayouts = findViewsByClassNames(root, new String[]{"com.android.launcher3.CellLayout"});
 
                 if (!workspaces.isEmpty()) {
                     for (View ws : workspaces) {
-                        collectMovableItems(ws, targets);
+                        collectMovableItems(ws, targets, false);
                     }
-                } else {
-                    collectMovableItems(root, targets);
+                }
+                // Explicitly scan all CellLayout pages (covers offscreen workspace pages).
+                for (View cl : cellLayouts) {
+                    collectMovableItems(cl, targets, false);
+                }
+                if (workspaces.isEmpty() && cellLayouts.isEmpty()) {
+                    collectMovableItems(root, targets, false);
                 }
 
                 for (View hs : hotseats) {
-                    collectMovableItems(hs, targets);
+                    collectMovableItems(hs, targets, false);
                 }
 
                 for (View qsb : qsbs) {
@@ -525,12 +573,10 @@ public class GravitationHook implements IXposedHookLoadPackage {
 
                 collectTopPanelFallback(root, targets);
 
-                // Absolute fallback for crDroid/AOSP variants: collect direct children of CellLayout pages.
-                collectCellLayoutChildren(root, targets);
-
                 dedupe(targets);
                 GLog.i(TAG, "collectTargets: total=" + targets.size()
                         + " workspaces=" + workspaces.size()
+                        + " cellLayouts=" + cellLayouts.size()
                         + " hotseats=" + hotseats.size()
                         + " qsb=" + qsbs.size());
             } catch (Throwable t) {
@@ -539,11 +585,11 @@ public class GravitationHook implements IXposedHookLoadPackage {
             return targets;
         }
 
-        private void collectMovableItems(View root, List<View> out) {
+        private void collectMovableItems(View root, List<View> out, boolean visibleOnly) {
             if (root == null) return;
             try {
                 if (isMovableItem(root)) {
-                    if (isOnCurrentScreen(root) && !isDescendantOfAny(root, out)) {
+                    if ((!visibleOnly || isOnCurrentScreen(root)) && !isDescendantOfAny(root, out)) {
                         out.add(root);
                     }
                     return;
@@ -553,7 +599,7 @@ public class GravitationHook implements IXposedHookLoadPackage {
                     for (int i = 0; i < vg.getChildCount(); i++) {
                         View child = vg.getChildAt(i);
                         if (child == null) continue;
-                        collectMovableItems(child, out);
+                        collectMovableItems(child, out, visibleOnly);
                     }
                 }
             } catch (Throwable ignored) {
@@ -629,24 +675,21 @@ public class GravitationHook implements IXposedHookLoadPackage {
             }
         }
 
-        private void collectCellLayoutChildren(View root, List<View> out) {
+        private long lastActiveRefreshMs;
+
+        private void maybeRefreshTargetsForActiveGravity(Activity activity) {
             try {
-                List<View> cellLayouts = findViewsByClassNames(root, new String[]{"com.android.launcher3.CellLayout"});
-                for (View cl : cellLayouts) {
-                    if (!(cl instanceof ViewGroup)) continue;
-                    collectMovableItems(cl, out);
-                    // Also try shortcut-and-widget container children
-                    ViewGroup vg = (ViewGroup) cl;
-                    for (int i = 0; i < vg.getChildCount(); i++) {
-                        View child = vg.getChildAt(i);
-                        if (child instanceof ViewGroup) {
-                            collectMovableItems(child, out);
-                        }
-                    }
-                }
-            } catch (Throwable ignored) {
+                long now = android.os.SystemClock.uptimeMillis();
+                if (now - lastActiveRefreshMs < 1200L) return;
+                lastActiveRefreshMs = now;
+                List<View> targets = collectTargets(activity);
+                gravityEngine.addTargetsIfMissing(targets);
+            } catch (Throwable t) {
+                GLog.e(TAG, "maybeRefreshTargetsForActiveGravity failed", t);
             }
         }
+
+
 
         private void dumpViewHints(View root) {
             try {

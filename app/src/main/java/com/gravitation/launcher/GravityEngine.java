@@ -84,6 +84,36 @@ final class GravityEngine implements SensorEventListener {
         GLog.i(TAG, "GravityEngine.setTargets: " + targets.size());
     }
 
+    void addTargetsIfMissing(List<View> newTargets) {
+        if (!active || newTargets == null || newTargets.isEmpty()) return;
+        int added = 0;
+        for (View v : newTargets) {
+            if (v == null) continue;
+            if (containsTarget(v)) continue;
+            try {
+                if (v.getParent() == null || v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                if (states.containsKey(v)) continue;
+                ViewState st = new ViewState(v);
+                states.put(v, st);
+                bodies.add(new Body(v, st));
+                targets.add(v);
+                added++;
+            } catch (Throwable t) {
+                GLog.e(TAG, "addTargetsIfMissing failed for view", t);
+            }
+        }
+        if (added > 0) {
+            GLog.i(TAG, "GravityEngine.addTargetsIfMissing: added=" + added + " total=" + bodies.size());
+        }
+    }
+
+    private boolean containsTarget(View v) {
+        for (int i = 0; i < targets.size(); i++) {
+            if (targets.get(i) == v) return true;
+        }
+        return false;
+    }
+
     boolean isActive() {
         return active;
     }
