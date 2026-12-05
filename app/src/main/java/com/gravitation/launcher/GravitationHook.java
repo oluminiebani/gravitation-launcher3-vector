@@ -161,9 +161,9 @@ public class GravitationHook implements IXposedHookLoadPackage {
                         Activity activity = asLauncherActivity(param.thisObject);
                         if (activity == null) return;
                         boolean hasFocus = (boolean) param.args[0];
-                        GLog.d(TAG, "onWindowFocusChanged: " + hasFocus + " " + activity.getClass().getName());
                         if (hasFocus) {
-                            getOrCreateState(activity).onResume(activity);
+                            LauncherState state = stateFor(activity);
+                            if (state != null) state.onFocusGain();
                         }
                     } catch (Throwable t) {
                         GLog.e(TAG, "onWindowFocusChanged hook error", t);
@@ -403,12 +403,14 @@ public class GravitationHook implements IXposedHookLoadPackage {
                 shakeDetector.register(sensorManager);
             }
             if (gravityEngine != null) gravityEngine.onResume();
-            // pre-scan for diagnostics
-            try {
-                List<View> targets = collectTargets(activity);
-                GLog.i(TAG, "onResume pre-scan targets=" + targets.size());
-            } catch (Throwable t) {
-                GLog.e(TAG, "onResume pre-scan failed", t);
+        }
+
+        synchronized void onFocusGain() {
+            // Lightweight: only ensure shake sensor is registered. No view scanning here.
+            Activity activity = activityRef != null ? activityRef.get() : null;
+            if (activity == null) return;
+            if (shakeDetector != null && sensorManager != null) {
+                shakeDetector.register(sensorManager);
             }
         }
 
@@ -541,7 +543,7 @@ public class GravitationHook implements IXposedHookLoadPackage {
             if (root == null) return;
             try {
                 if (isMovableItem(root)) {
-                    if (!isDescendantOfAny(root, out)) {
+                    if (isOnCurrentScreen(root) && !isDescendantOfAny(root, out)) {
                         out.add(root);
                     }
                     return;
@@ -555,6 +557,28 @@ public class GravitationHook implements IXposedHookLoadPackage {
                     }
                 }
             } catch (Throwable ignored) {
+            }
+        }
+
+        private boolean isOnCurrentScreen(View v) {
+            try {
+                if (v == null) return false;
+                if (!v.isAttachedToWindow()) return true; // be permissive during early layout
+                if (v.getWidth() <= 0 || v.getHeight() <= 0) return false;
+                android.graphics.Rect r = new android.graphics.Rect();
+                boolean visible = v.getGlobalVisibleRect(r);
+                if (!visible) return false;
+                View root = v.getRootView();
+                if (root != null && root.getWidth() > 0 && root.getHeight() > 0) {
+                    android.graphics.Rect rootR = new android.graphics.Rect();
+                    root.getGlobalVisibleRect(rootR);
+                    if (!android.graphics.Rect.intersects(r, rootR)) return false;
+                    // ignore tiny offscreen leftovers
+                    if (r.width() < 2 || r.height() < 2) return false;
+                }
+                return true;
+            } catch (Throwable t) {
+                return true;
             }
         }
 
