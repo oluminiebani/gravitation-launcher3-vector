@@ -3,7 +3,6 @@ package com.gravitation.launcher;
 import android.animation.Animator;
 import android.animation.AnimatorListenerAdapter;
 import android.animation.ValueAnimator;
-import android.graphics.Rect;
 import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
@@ -27,11 +26,20 @@ final class GravityEngine implements SensorEventListener {
     private static final String TAG = "GravitationHook";
     private static final float GRAVITY_SCALE = 2600f; // px/s^2 per G
     private static final float FRICTION = 0.985f;
-    private static final float BOUNCE = 0.35f;
+    private static final float WALL_BOUNCE = 0.35f;
     private static final float MAX_VELOCITY = 5200f;
     private static final long RESTORE_DURATION_MS = 450L;
 
+    private static final int COLLISION_ITERATIONS = 2;
+    private static final float COLLISION_PADDING = 3f;
+    private static final float RESTITUTION = 0.45f;
+    private static final float TANGENTIAL_FRICTION = 0.90f;
+    private static final float POSITION_SLOP = 0.5f;
+    private static final float POSITION_CORRECTION_PERCENT = 0.80f;
+    private static final float MAX_PUSH_PER_ITERATION = 24f;
+
     private final List<View> targets = new ArrayList<>();
+    private final ArrayList<Body> bodies = new ArrayList<>();
     private final IdentityHashMap<View, ViewState> states = new IdentityHashMap<>();
     private Choreographer choreographer;
     private final Choreographer.FrameCallback frameCallback = new Choreographer.FrameCallback() {
@@ -94,7 +102,7 @@ final class GravityEngine implements SensorEventListener {
         registerMotionSensors();
         lastFrameNanos = 0L;
         scheduleFrame();
-        GLog.i(TAG, "GravityEngine.activate: gravity ON, targets=" + targets.size() + " states=" + states.size());
+        GLog.i(TAG, "GravityEngine.activate: gravity ON, targets=" + targets.size() + " bodies=" + bodies.size());
     }
 
     void deactivateAndRestore() {
@@ -131,6 +139,7 @@ final class GravityEngine implements SensorEventListener {
         cancelRestore();
         restoreImmediately();
         targets.clear();
+        bodies.clear();
     }
 
     private void ensureChoreographer() {
@@ -167,10 +176,15 @@ final class GravityEngine implements SensorEventListener {
 
     private void captureStates() {
         states.clear();
-        for (View v : targets) {
+        bodies.clear();
+        for (int i = 0; i < targets.size(); i++) {
+            View v = targets.get(i);
             try {
                 if (v == null || v.getParent() == null) continue;
-                states.put(v, new ViewState(v));
+                if (v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                ViewState st = new ViewState(v);
+                states.put(v, st);
+                bodies.add(new Body(v, st));
             } catch (Throwable t) {
                 GLog.e(TAG, "capture state failed", t);
             }
@@ -217,9 +231,10 @@ final class GravityEngine implements SensorEventListener {
         final float ay = gravityY * GRAVITY_SCALE;
 
         int moved = 0;
-        for (Map.Entry<View, ViewState> entry : states.entrySet()) {
-            View v = entry.getKey();
-            ViewState st = entry.getValue();
+        for (int i = 0; i < bodies.size(); i++) {
+            Body b = bodies.get(i);
+            View v = b.view;
+            ViewState st = b.state;
             if (v == null || st == null) continue;
             try {
                 if (v.getParent() == null || v.getWidth() == 0 || v.getHeight() == 0) continue;
@@ -230,21 +245,8 @@ final class GravityEngine implements SensorEventListener {
                 float nx = v.getTranslationX() + st.velocityX * dt;
                 float ny = v.getTranslationY() + st.velocityY * dt;
 
-                Rect bounds = computeBounds(v);
-                if (nx < bounds.left) {
-                    nx = bounds.left;
-                    st.velocityX = -st.velocityX * BOUNCE;
-                } else if (nx > bounds.right) {
-                    nx = bounds.right;
-                    st.velocityX = -st.velocityX * BOUNCE;
-                }
-                if (ny < bounds.top) {
-                    ny = bounds.top;
-                    st.velocityY = -st.velocityY * BOUNCE;
-                } else if (ny > bounds.bottom) {
-                    ny = bounds.bottom;
-                    st.velocityY = -st.velocityY * BOUNCE;
-                }
+                nx = clampToBoundsX(v, nx, st);
+                ny = clampToBoundsY(v, ny, st);
 
                 v.setTranslationX(nx);
                 v.setTranslationY(ny);
@@ -253,40 +255,187 @@ final class GravityEngine implements SensorEventListener {
             } catch (Throwable ignored) {
             }
         }
+
+        resolveCollisions(COLLISION_ITERATIONS);
+
         if (moved == 0) {
             GLog.d(TAG, "GravityEngine.tick: no movable views this frame");
         }
         scheduleFrame();
     }
 
-    private Rect computeBounds(View v) {
-        ViewParent parent = v.getParent();
+    private float clampToBoundsX(View v, float nx, ViewState st) {
         int pw;
-        int ph;
+        ViewParent parent = v.getParent();
         if (parent instanceof ViewGroup) {
-            ViewGroup p = (ViewGroup) parent;
-            pw = p.getWidth();
-            ph = p.getHeight();
+            pw = ((ViewGroup) parent).getWidth();
         } else {
             View root = v.getRootView();
             pw = root != null ? root.getWidth() : v.getWidth();
-            ph = root != null ? root.getHeight() : v.getHeight();
         }
         float leftLimit = -v.getLeft() + 2f;
-        float topLimit = -v.getTop() + 2f;
         float rightLimit = (pw - (v.getLeft() + v.getWidth())) - 2f;
-        float bottomLimit = (ph - (v.getTop() + v.getHeight())) - 2f;
         if (rightLimit < leftLimit) {
             float mid = (leftLimit + rightLimit) / 2f;
             leftLimit = mid;
             rightLimit = mid;
         }
+        if (nx < leftLimit) {
+            nx = leftLimit;
+            st.velocityX = -st.velocityX * WALL_BOUNCE;
+        } else if (nx > rightLimit) {
+            nx = rightLimit;
+            st.velocityX = -st.velocityX * WALL_BOUNCE;
+        }
+        return nx;
+    }
+
+    private float clampToBoundsY(View v, float ny, ViewState st) {
+        int ph;
+        ViewParent parent = v.getParent();
+        if (parent instanceof ViewGroup) {
+            ph = ((ViewGroup) parent).getHeight();
+        } else {
+            View root = v.getRootView();
+            ph = root != null ? root.getHeight() : v.getHeight();
+        }
+        float topLimit = -v.getTop() + 2f;
+        float bottomLimit = (ph - (v.getTop() + v.getHeight())) - 2f;
         if (bottomLimit < topLimit) {
             float mid = (topLimit + bottomLimit) / 2f;
             topLimit = mid;
             bottomLimit = mid;
         }
-        return new Rect((int) leftLimit, (int) topLimit, (int) rightLimit, (int) bottomLimit);
+        if (ny < topLimit) {
+            ny = topLimit;
+            st.velocityY = -st.velocityY * WALL_BOUNCE;
+        } else if (ny > bottomLimit) {
+            ny = bottomLimit;
+            st.velocityY = -st.velocityY * WALL_BOUNCE;
+        }
+        return ny;
+    }
+
+    private void resolveCollisions(int iterations) {
+        final int size = bodies.size();
+        if (size < 2) return;
+        for (int iter = 0; iter < iterations; iter++) {
+            for (int i = 0; i < size; i++) {
+                Body a = bodies.get(i);
+                View va = a.view;
+                ViewState sa = a.state;
+                if (va == null || sa == null || va.getParent() == null) continue;
+                float aw = va.getWidth() * va.getScaleX();
+                float ah = va.getHeight() * va.getScaleY();
+                if (aw <= 0f || ah <= 0f) continue;
+                float aHalfW = aw * 0.5f;
+                float aHalfH = ah * 0.5f;
+                float acx = va.getLeft() + va.getTranslationX() + va.getWidth() * 0.5f;
+                float acy = va.getTop() + va.getTranslationY() + va.getHeight() * 0.5f;
+
+                for (int j = i + 1; j < size; j++) {
+                    Body b = bodies.get(j);
+                    View vb = b.view;
+                    ViewState sb = b.state;
+                    if (vb == null || sb == null || vb.getParent() == null) continue;
+                    // Only collide items in the same parent coordinate space.
+                    if (va.getParent() != vb.getParent()) continue;
+
+                    float bw = vb.getWidth() * vb.getScaleX();
+                    float bh = vb.getHeight() * vb.getScaleY();
+                    if (bw <= 0f || bh <= 0f) continue;
+                    float bHalfW = bw * 0.5f;
+                    float bHalfH = bh * 0.5f;
+                    float bcx = vb.getLeft() + vb.getTranslationX() + vb.getWidth() * 0.5f;
+                    float bcy = vb.getTop() + vb.getTranslationY() + vb.getHeight() * 0.5f;
+
+                    float dx = bcx - acx;
+                    float dy = bcy - acy;
+                    float overlapX = (aHalfW + bHalfW + COLLISION_PADDING) - Math.abs(dx);
+                    if (overlapX <= 0f) continue;
+                    float overlapY = (aHalfH + bHalfH + COLLISION_PADDING) - Math.abs(dy);
+                    if (overlapY <= 0f) continue;
+
+                    float nx;
+                    float ny;
+                    float penetration;
+                    if (overlapX < overlapY) {
+                        penetration = overlapX;
+                        nx = dx >= 0f ? 1f : -1f;
+                        ny = 0f;
+                    } else {
+                        penetration = overlapY;
+                        nx = 0f;
+                        ny = dy >= 0f ? 1f : -1f;
+                    }
+
+                    // Degenerate center overlap: push apart by velocity/axis hint.
+                    if (Math.abs(dx) < 0.001f && Math.abs(dy) < 0.001f) {
+                        nx = (sa.velocityX - sb.velocityX) >= 0f ? -1f : 1f;
+                        ny = 0.2f;
+                        float nlen = (float) Math.sqrt(nx * nx + ny * ny);
+                        if (nlen > 0f) {
+                            nx /= nlen;
+                            ny /= nlen;
+                        }
+                    }
+
+                    float invMassA = a.invMass;
+                    float invMassB = b.invMass;
+                    float invMassSum = invMassA + invMassB;
+                    if (invMassSum <= 0f) continue;
+
+                    float correctionMag = Math.max(penetration - POSITION_SLOP, 0f) / invMassSum * POSITION_CORRECTION_PERCENT;
+                    correctionMag = Math.min(correctionMag, MAX_PUSH_PER_ITERATION);
+                    float moveAx = -correctionMag * invMassA * nx;
+                    float moveAy = -correctionMag * invMassA * ny;
+                    float moveBx = correctionMag * invMassB * nx;
+                    float moveBy = correctionMag * invMassB * ny;
+
+                    if (moveAx != 0f || moveAy != 0f) {
+                        va.setTranslationX(clampToBoundsX(va, va.getTranslationX() + moveAx, sa));
+                        va.setTranslationY(clampToBoundsY(va, va.getTranslationY() + moveAy, sa));
+                    }
+                    if (moveBx != 0f || moveBy != 0f) {
+                        vb.setTranslationX(clampToBoundsX(vb, vb.getTranslationX() + moveBx, sb));
+                        vb.setTranslationY(clampToBoundsY(vb, vb.getTranslationY() + moveBy, sb));
+                    }
+
+                    float rvx = sb.velocityX - sa.velocityX;
+                    float rvy = sb.velocityY - sa.velocityY;
+                    float velAlongNormal = rvx * nx + rvy * ny;
+                    if (velAlongNormal > 0f) {
+                        continue; // separating
+                    }
+
+                    float impulseScalar = -(1f + RESTITUTION) * velAlongNormal / invMassSum;
+                    float impulseX = impulseScalar * nx;
+                    float impulseY = impulseScalar * ny;
+
+                    sa.velocityX -= impulseX * invMassA;
+                    sa.velocityY -= impulseY * invMassA;
+                    sb.velocityX += impulseX * invMassB;
+                    sb.velocityY += impulseY * invMassB;
+
+                    // Tangential friction to reduce jitter/sliding pile-ups.
+                    float tx = -ny;
+                    float ty = nx;
+                    float velAlongTangent = rvx * tx + rvy * ty;
+                    float frictionImpulse = -velAlongTangent / invMassSum * (1f - TANGENTIAL_FRICTION);
+                    float fImpulseX = frictionImpulse * tx;
+                    float fImpulseY = frictionImpulse * ty;
+                    sa.velocityX -= fImpulseX * invMassA;
+                    sa.velocityY -= fImpulseY * invMassA;
+                    sb.velocityX += fImpulseX * invMassB;
+                    sb.velocityY += fImpulseY * invMassB;
+
+                    sa.velocityX = clamp(sa.velocityX, -MAX_VELOCITY, MAX_VELOCITY);
+                    sa.velocityY = clamp(sa.velocityY, -MAX_VELOCITY, MAX_VELOCITY);
+                    sb.velocityX = clamp(sb.velocityX, -MAX_VELOCITY, MAX_VELOCITY);
+                    sb.velocityY = clamp(sb.velocityY, -MAX_VELOCITY, MAX_VELOCITY);
+                }
+            }
+        }
     }
 
     private void startRestoreAnimation() {
@@ -294,9 +443,10 @@ final class GravityEngine implements SensorEventListener {
         if (states.isEmpty()) return;
 
         final IdentityHashMap<View, float[]> from = new IdentityHashMap<>();
-        for (Map.Entry<View, ViewState> entry : states.entrySet()) {
-            View v = entry.getKey();
-            ViewState st = entry.getValue();
+        for (int i = 0; i < bodies.size(); i++) {
+            Body b = bodies.get(i);
+            View v = b.view;
+            ViewState st = b.state;
             if (v == null || st == null) continue;
             try {
                 from.put(v, new float[]{
@@ -305,6 +455,22 @@ final class GravityEngine implements SensorEventListener {
                         v.getScaleX(), v.getScaleY(), v.getAlpha()
                 });
             } catch (Throwable ignored) {
+            }
+        }
+        // include any states not in bodies (safety)
+        if (from.isEmpty()) {
+            for (Map.Entry<View, ViewState> entry : states.entrySet()) {
+                View v = entry.getKey();
+                ViewState st = entry.getValue();
+                if (v == null || st == null) continue;
+                try {
+                    from.put(v, new float[]{
+                            v.getTranslationX(), v.getTranslationY(),
+                            v.getRotation(), v.getRotationX(), v.getRotationY(),
+                            v.getScaleX(), v.getScaleY(), v.getAlpha()
+                    });
+                } catch (Throwable ignored) {
+                }
             }
         }
 
@@ -369,6 +535,7 @@ final class GravityEngine implements SensorEventListener {
             }
         }
         states.clear();
+        bodies.clear();
     }
 
     private void cancelRestore() {
@@ -441,5 +608,45 @@ final class GravityEngine implements SensorEventListener {
 
     private static float lerp(float a, float b, float t) {
         return a + (b - a) * t;
+    }
+
+    private static final class Body {
+        final View view;
+        final ViewState state;
+        final float invMass;
+
+        Body(View view, ViewState state) {
+            this.view = view;
+            this.state = state;
+            float w = Math.max(1f, view.getWidth() * view.getScaleX());
+            float h = Math.max(1f, view.getHeight() * view.getScaleY());
+            float area = w * h;
+            float inv = 1f / area;
+            // Make large widgets/panels heavier so icons move more.
+            String name = "";
+            try {
+                name = view.getClass().getName();
+            } catch (Throwable ignored) {
+            }
+            String lower = name.toLowerCase();
+            boolean heavy = lower.contains("widgethostview") || lower.contains("qsb")
+                    || lower.contains("smartspace") || lower.contains("workspace")
+                    || lower.contains("hotseat") || lower.contains("search")
+                    || (w > dp(view, 180) && h > dp(view, 100));
+            if (heavy) {
+                inv *= 0.20f;
+            } else if (lower.contains("folder")) {
+                inv *= 0.85f;
+            }
+            this.invMass = inv;
+        }
+
+        private static float dp(View v, float dp) {
+            try {
+                return dp * v.getResources().getDisplayMetrics().density;
+            } catch (Throwable ignored) {
+                return dp * 3f;
+            }
+        }
     }
 }
