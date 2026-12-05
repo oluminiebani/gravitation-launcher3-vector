@@ -8,6 +8,7 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.os.SystemClock;
 import android.view.Choreographer;
 import android.view.Display;
 import android.view.Surface;
@@ -21,14 +22,13 @@ import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 
-import de.robv.android.xposed.XposedBridge;
-
 final class GravityEngine implements SensorEventListener {
 
-    private static final float GRAVITY_SCALE = 2200f; // px/s^2 per G
+    private static final String TAG = "GravitationHook";
+    private static final float GRAVITY_SCALE = 2600f; // px/s^2 per G
     private static final float FRICTION = 0.985f;
     private static final float BOUNCE = 0.35f;
-    private static final float MAX_VELOCITY = 4500f;
+    private static final float MAX_VELOCITY = 5200f;
     private static final long RESTORE_DURATION_MS = 450L;
 
     private final List<View> targets = new ArrayList<>();
@@ -51,14 +51,21 @@ final class GravityEngine implements SensorEventListener {
     private long lastFrameNanos;
     private float gravityX;
     private float gravityY;
+    private long lastSensorLogAt;
     private ValueAnimator restoreAnimator;
 
     void attach(SensorManager sm, Display d) {
         this.sensorManager = sm;
         this.display = d;
-        if (sm == null) return;
+        if (sm == null) {
+            GLog.e(TAG, "GravityEngine.attach: SensorManager is null");
+            return;
+        }
         gravitySensor = sm.getDefaultSensor(Sensor.TYPE_GRAVITY);
         accelSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
+        GLog.i(TAG, "GravityEngine.attach: gravitySensor=" + (gravitySensor != null)
+                + " accelSensor=" + (accelSensor != null)
+                + " display=" + (d != null));
     }
 
     void setTargets(List<View> newTargets) {
@@ -67,6 +74,7 @@ final class GravityEngine implements SensorEventListener {
         for (View v : newTargets) {
             if (v != null) targets.add(v);
         }
+        GLog.i(TAG, "GravityEngine.setTargets: " + targets.size());
     }
 
     boolean isActive() {
@@ -76,7 +84,7 @@ final class GravityEngine implements SensorEventListener {
     void activate() {
         if (active) return;
         if (targets.isEmpty()) {
-            XposedBridge.log("Gravitation: activate skipped (no targets)");
+            GLog.e(TAG, "GravityEngine.activate skipped: no targets");
             return;
         }
         ensureChoreographer();
@@ -86,20 +94,21 @@ final class GravityEngine implements SensorEventListener {
         registerMotionSensors();
         lastFrameNanos = 0L;
         scheduleFrame();
-        XposedBridge.log("Gravitation: gravity ON, targets=" + targets.size());
+        GLog.i(TAG, "GravityEngine.activate: gravity ON, targets=" + targets.size() + " states=" + states.size());
     }
 
     void deactivateAndRestore() {
-        if (!active && states.isEmpty()) return;
+        if (!active && states.isEmpty() && restoreAnimator == null) return;
         active = false;
         unscheduleFrame();
         unregisterMotionSensors();
         startRestoreAnimation();
-        XposedBridge.log("Gravitation: gravity OFF, restoring");
+        GLog.i(TAG, "GravityEngine.deactivateAndRestore: gravity OFF");
     }
 
     void onPause() {
         if (active || !states.isEmpty() || restoreAnimator != null) {
+            GLog.i(TAG, "GravityEngine.onPause: restoring and releasing");
             active = false;
             unscheduleFrame();
             unregisterMotionSensors();
@@ -112,10 +121,10 @@ final class GravityEngine implements SensorEventListener {
     }
 
     void onResume() {
-        // No-op: user toggles with shake. Sensors for shake are managed by ShakeDetector.
     }
 
     void onDestroy() {
+        GLog.i(TAG, "GravityEngine.onDestroy");
         active = false;
         unscheduleFrame();
         unregisterMotionSensors();
@@ -129,7 +138,7 @@ final class GravityEngine implements SensorEventListener {
         try {
             choreographer = Choreographer.getInstance();
         } catch (Throwable t) {
-            XposedBridge.log("Gravitation: Choreographer unavailable: " + t);
+            GLog.e(TAG, "Choreographer unavailable", t);
         }
     }
 
@@ -138,10 +147,13 @@ final class GravityEngine implements SensorEventListener {
         try {
             Sensor s = gravitySensor != null ? gravitySensor : accelSensor;
             if (s != null) {
-                sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+                boolean ok = sensorManager.registerListener(this, s, SensorManager.SENSOR_DELAY_GAME);
+                GLog.i(TAG, "GravityEngine.registerMotionSensors: " + s.getType() + " ok=" + ok);
+            } else {
+                GLog.e(TAG, "GravityEngine.registerMotionSensors: no motion sensor");
             }
         } catch (Throwable t) {
-            XposedBridge.log("Gravitation: motion sensor register failed: " + t);
+            GLog.e(TAG, "motion sensor register failed", t);
         }
     }
 
@@ -157,13 +169,13 @@ final class GravityEngine implements SensorEventListener {
         states.clear();
         for (View v : targets) {
             try {
-                if (v == null) continue;
-                if (v.getParent() == null) continue;
+                if (v == null || v.getParent() == null) continue;
                 states.put(v, new ViewState(v));
             } catch (Throwable t) {
-                XposedBridge.log("Gravitation: capture state failed: " + t);
+                GLog.e(TAG, "capture state failed", t);
             }
         }
+        GLog.i(TAG, "GravityEngine.captureStates: captured=" + states.size());
     }
 
     private void scheduleFrame() {
@@ -175,7 +187,7 @@ final class GravityEngine implements SensorEventListener {
             frameScheduled = true;
         } catch (Throwable t) {
             frameScheduled = false;
-            XposedBridge.log("Gravitation: postFrame failed: " + t);
+            GLog.e(TAG, "postFrame failed", t);
         }
     }
 
@@ -204,6 +216,7 @@ final class GravityEngine implements SensorEventListener {
         final float ax = gravityX * GRAVITY_SCALE;
         final float ay = gravityY * GRAVITY_SCALE;
 
+        int moved = 0;
         for (Map.Entry<View, ViewState> entry : states.entrySet()) {
             View v = entry.getKey();
             ViewState st = entry.getValue();
@@ -236,8 +249,12 @@ final class GravityEngine implements SensorEventListener {
                 v.setTranslationX(nx);
                 v.setTranslationY(ny);
                 v.setRotation(st.rotation + clamp(st.velocityX * 0.01f, -12f, 12f));
+                moved++;
             } catch (Throwable ignored) {
             }
+        }
+        if (moved == 0) {
+            GLog.d(TAG, "GravityEngine.tick: no movable views this frame");
         }
         scheduleFrame();
     }
@@ -326,6 +343,7 @@ final class GravityEngine implements SensorEventListener {
             }
         });
         restoreAnimator.start();
+        GLog.i(TAG, "GravityEngine.startRestoreAnimation: views=" + from.size());
     }
 
     private void finishRestore() {
@@ -370,11 +388,15 @@ final class GravityEngine implements SensorEventListener {
             float x = event.values[0];
             float y = event.values[1];
             float[] mapped = mapToScreen(x, y);
-            // Map so items fall toward the physically lower side of the screen.
             this.gravityX = -mapped[0] / SensorManager.GRAVITY_EARTH;
             this.gravityY = mapped[1] / SensorManager.GRAVITY_EARTH;
             this.gravityX = clamp(this.gravityX, -1.5f, 1.5f);
             this.gravityY = clamp(this.gravityY, -1.5f, 1.5f);
+            long now = SystemClock.uptimeMillis();
+            if (now - lastSensorLogAt > 1500L) {
+                lastSensorLogAt = now;
+                GLog.d(TAG, "GravityEngine.sensor: gx=" + gravityX + " gy=" + gravityY);
+            }
         } catch (Throwable ignored) {
         }
     }

@@ -2,12 +2,15 @@ package com.gravitation.launcher;
 
 import android.app.Activity;
 import android.app.Application;
+import android.app.Instrumentation;
 import android.content.Context;
 import android.hardware.SensorManager;
+import android.os.Bundle;
 import android.view.Display;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.ViewParent;
+import android.view.ViewTreeObserver;
 
 import java.lang.ref.WeakReference;
 import java.util.ArrayList;
@@ -24,7 +27,7 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 
 public class GravitationHook implements IXposedHookLoadPackage {
 
-    private static final String TAG = "Gravitation: ";
+    private static final String TAG = "GravitationHook";
     private static final Set<String> LAUNCHER_PACKAGES = new HashSet<>(Arrays.asList(
             "com.android.launcher3",
             "com.google.android.apps.nexuslauncher",
@@ -35,54 +38,58 @@ public class GravitationHook implements IXposedHookLoadPackage {
             "com.android.launcher3.Launcher",
             "com.android.launcher3.uioverrides.QuickstepLauncher",
             "com.android.launcher3.Launcher3QuickStep",
-            "com.android.searchlauncher.SearchLauncher"
+            "com.android.searchlauncher.SearchLauncher",
+            "com.android.launcher3.uioverrides.QuickstepLauncher",
+            "com.android.launcher3.BubbleTextView"
     };
 
     private static final String[] WORKSPACE_CLASSES = new String[]{
             "com.android.launcher3.Workspace",
-            "com.android.launcher3.PagedView"
+            "com.android.launcher3.PagedView",
+            "com.android.launcher3.CellLayout"
     };
     private static final String[] HOTSEAT_CLASSES = new String[]{
             "com.android.launcher3.Hotseat"
     };
     private static final String[] QSB_CONTAINER_CLASSES = new String[]{
             "com.android.launcher3.qsb.QsbContainerView",
-            "com.android.launcher3.qsb.QsbContainerView$QsbFragment"
+            "com.android.launcher3.qsb.QsbWidgetHostView",
+            "com.android.launcher3.widget.LauncherAppWidgetHostView"
     };
-    private static final String[] ITEM_CLASS_NAMES = new String[]{
-            "com.android.launcher3.BubbleTextView",
-            "com.android.launcher3.folder.FolderIcon",
-            "com.android.launcher3.widget.LauncherAppWidgetHostView",
-            "com.android.launcher3.qsb.QsbWidgetHostView"
+    private static final String[] TOP_PANEL_NAME_HINTS = new String[]{
+            "qsb", "smartspace", "at_a_glance", "ataglance", "glance", "search_container", "workspace_widget", "important", "overview", "top_panel"
     };
 
     @Override
     public void handleLoadPackage(final XC_LoadPackage.LoadPackageParam lpparam) throws Throwable {
         if (lpparam == null || lpparam.packageName == null) return;
-        // Hook only launcher-like packages. crDroid uses com.android.launcher3.
         if (!isTargetPackage(lpparam.packageName)) return;
 
-        XposedBridge.log(TAG + "loaded in package " + lpparam.packageName);
+        GLog.i(TAG, "handleLoadPackage: hooking package=" + lpparam.packageName + " process=" + lpparam.processName);
 
         hookActivityLifecycle(lpparam);
         hookLauncherSpecific(lpparam);
+        hookInstrumentation(lpparam);
+        hookActivityThread(lpparam);
     }
 
     private boolean isTargetPackage(String pkg) {
         if (LAUNCHER_PACKAGES.contains(pkg)) return true;
-        // accept crDroid/custom forks that still contain launcher3
-        return pkg.contains("launcher3") || pkg.endsWith(".launcher");
+        return pkg.contains("launcher3") || pkg.endsWith(".launcher") || pkg.contains("nexuslauncher");
     }
 
     private void hookLauncherSpecific(final XC_LoadPackage.LoadPackageParam lpparam) {
         for (String clsName : LAUNCHER_CLASS_CANDIDATES) {
             try {
                 Class<?> cls = XposedHelpers.findClassIfExists(clsName, lpparam.classLoader);
-                if (cls == null) continue;
-                hookLifecycleMethods(cls, lpparam);
-                XposedBridge.log(TAG + "hooked launcher class " + clsName);
+                if (cls == null) {
+                    GLog.d(TAG, "class not found: " + clsName);
+                    continue;
+                }
+                hookLifecycleMethods(cls);
+                GLog.i(TAG, "hooked launcher class " + clsName);
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "skip " + clsName + ": " + t);
+                GLog.e(TAG, "skip hook class " + clsName, t);
             }
         }
     }
@@ -90,30 +97,35 @@ public class GravitationHook implements IXposedHookLoadPackage {
     private void hookActivityLifecycle(final XC_LoadPackage.LoadPackageParam lpparam) {
         try {
             Class<?> activityClass = XposedHelpers.findClass("android.app.Activity", lpparam.classLoader);
+
             XposedBridge.hookAllMethods(activityClass, "onCreate", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         Activity activity = asLauncherActivity(param.thisObject);
                         if (activity == null) return;
+                        GLog.i(TAG, "Activity.onCreate: " + activity.getClass().getName());
                         getOrCreateState(activity).onCreate(activity);
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "onCreate hook error: " + t);
+                        GLog.e(TAG, "onCreate hook error", t);
                     }
                 }
             });
+
             XposedBridge.hookAllMethods(activityClass, "onResume", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
                         Activity activity = asLauncherActivity(param.thisObject);
                         if (activity == null) return;
+                        GLog.i(TAG, "Activity.onResume: " + activity.getClass().getName());
                         getOrCreateState(activity).onResume(activity);
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "onResume hook error: " + t);
+                        GLog.e(TAG, "onResume hook error", t);
                     }
                 }
             });
+
             XposedBridge.hookAllMethods(activityClass, "onPause", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -123,10 +135,11 @@ public class GravitationHook implements IXposedHookLoadPackage {
                         LauncherState state = stateFor(activity);
                         if (state != null) state.onPause();
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "onPause hook error: " + t);
+                        GLog.e(TAG, "onPause hook error", t);
                     }
                 }
             });
+
             XposedBridge.hookAllMethods(activityClass, "onDestroy", new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam param) {
@@ -136,25 +149,167 @@ public class GravitationHook implements IXposedHookLoadPackage {
                         LauncherState state = stateFor(activity);
                         if (state != null) state.onDestroy();
                     } catch (Throwable t) {
-                        XposedBridge.log(TAG + "onDestroy hook error: " + t);
+                        GLog.e(TAG, "onDestroy hook error", t);
                     }
                 }
             });
-        } catch (Throwable t) {
-            XposedBridge.log(TAG + "hookActivityLifecycle failed: " + t);
-        }
-    }
 
-    private void hookLifecycleMethods(Class<?> cls, final XC_LoadPackage.LoadPackageParam lpparam) {
-        // Best-effort extra hooks for direct launcher classes (safe if already hooked via Activity)
-        try {
-            XposedHelpers.findAndHookMethod(cls, "onCreate", android.os.Bundle.class, new XC_MethodHook() {
+            XposedBridge.hookAllMethods(activityClass, "onWindowFocusChanged", new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam param) {
                     try {
+                        Activity activity = asLauncherActivity(param.thisObject);
+                        if (activity == null) return;
+                        boolean hasFocus = (boolean) param.args[0];
+                        GLog.d(TAG, "onWindowFocusChanged: " + hasFocus + " " + activity.getClass().getName());
+                        if (hasFocus) {
+                            getOrCreateState(activity).onResume(activity);
+                        }
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "onWindowFocusChanged hook error", t);
+                    }
+                }
+            });
+
+            GLog.i(TAG, "hooked android.app.Activity lifecycle methods");
+        } catch (Throwable t) {
+            GLog.e(TAG, "hookActivityLifecycle failed", t);
+        }
+    }
+
+    private void hookInstrumentation(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> instrClass = XposedHelpers.findClass("android.app.Instrumentation", lpparam.classLoader);
+            XposedBridge.hookAllMethods(instrClass, "callActivityOnResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    bindFromArgs(param.args);
+                }
+            });
+            XposedBridge.hookAllMethods(instrClass, "callActivityOnCreate", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    bindFromArgs(param.args);
+                }
+            });
+            XposedBridge.hookAllMethods(instrClass, "callActivityOnPause", new XC_MethodHook() {
+                @Override
+                protected void beforeHookedMethod(MethodHookParam param) {
+                    pauseFromArgs(param.args);
+                }
+            });
+            GLog.i(TAG, "hooked Instrumentation callbacks");
+        } catch (Throwable t) {
+            GLog.e(TAG, "hookInstrumentation failed", t);
+        }
+    }
+
+    private void hookActivityThread(final XC_LoadPackage.LoadPackageParam lpparam) {
+        try {
+            Class<?> at = XposedHelpers.findClassIfExists("android.app.ActivityThread", lpparam.classLoader);
+            if (at == null) return;
+            XposedBridge.hookAllMethods(at, "handleResumeActivity", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        Object activity = null;
+                        // common signatures vary across Android versions
+                        for (Object arg : param.args) {
+                            if (arg instanceof Activity) {
+                                activity = arg;
+                                break;
+                            }
+                        }
+                        if (activity == null) {
+                            try {
+                                Object token = param.args != null && param.args.length > 0 ? param.args[0] : null;
+                                Object activities = XposedHelpers.getObjectField(param.thisObject, "mActivities");
+                                if (activities instanceof java.util.Map && token != null) {
+                                    Object record = ((java.util.Map<?, ?>) activities).get(token);
+                                    if (record != null) {
+                                        activity = XposedHelpers.getObjectField(record, "activity");
+                                    }
+                                }
+                            } catch (Throwable ignored) {
+                            }
+                        }
+                        if (activity instanceof Activity) {
+                            Activity a = asLauncherActivity(activity);
+                            if (a != null) {
+                                GLog.d(TAG, "ActivityThread.handleResumeActivity: " + a.getClass().getName());
+                                getOrCreateState(a).onResume(a);
+                            }
+                        }
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "handleResumeActivity hook error", t);
+                    }
+                }
+            });
+            GLog.i(TAG, "hooked ActivityThread.handleResumeActivity");
+        } catch (Throwable t) {
+            GLog.e(TAG, "hookActivityThread failed", t);
+        }
+    }
+
+    private void bindFromArgs(Object[] args) {
+        if (args == null) return;
+        for (Object arg : args) {
+            if (arg instanceof Activity) {
+                Activity a = asLauncherActivity(arg);
+                if (a != null) {
+                    try {
+                        getOrCreateState(a).onResume(a);
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "bindFromArgs failed", t);
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    private void pauseFromArgs(Object[] args) {
+        if (args == null) return;
+        for (Object arg : args) {
+            if (arg instanceof Activity) {
+                Activity a = asLauncherActivity(arg);
+                if (a != null) {
+                    LauncherState s = stateFor(a);
+                    if (s != null) s.onPause();
+                }
+                return;
+            }
+        }
+    }
+
+    private void hookLifecycleMethods(Class<?> cls) {
+        try {
+            XposedHelpers.findAndHookMethod(cls, "onCreate", Bundle.class, new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof Activity)) return;
                         Activity a = (Activity) param.thisObject;
+                        GLog.i(TAG, "direct onCreate: " + a.getClass().getName());
                         getOrCreateState(a).onCreate(a);
-                    } catch (Throwable ignored) {
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "direct onCreate error", t);
+                    }
+                }
+            });
+        } catch (Throwable ignored) {
+        }
+        try {
+            XposedHelpers.findAndHookMethod(cls, "onResume", new XC_MethodHook() {
+                @Override
+                protected void afterHookedMethod(MethodHookParam param) {
+                    try {
+                        if (!(param.thisObject instanceof Activity)) return;
+                        Activity a = (Activity) param.thisObject;
+                        GLog.i(TAG, "direct onResume: " + a.getClass().getName());
+                        getOrCreateState(a).onResume(a);
+                    } catch (Throwable t) {
+                        GLog.e(TAG, "direct onResume error", t);
                     }
                 }
             });
@@ -165,11 +320,15 @@ public class GravitationHook implements IXposedHookLoadPackage {
     private Activity asLauncherActivity(Object obj) {
         if (!(obj instanceof Activity)) return null;
         Activity a = (Activity) obj;
-        String name = a.getClass().getName();
-        String pkg = a.getPackageName();
-        if (isTargetPackage(pkg)) return a;
-        if (name.startsWith("com.android.launcher3.")) return a;
-        if (name.contains("Launcher")) return a;
+        try {
+            String name = a.getClass().getName();
+            String pkg = a.getPackageName();
+            if (isTargetPackage(pkg)) return a;
+            if (name.startsWith("com.android.launcher3.")) return a;
+            if (name.contains("Launcher")) return a;
+        } catch (Throwable t) {
+            GLog.e(TAG, "asLauncherActivity error", t);
+        }
         return null;
     }
 
@@ -180,6 +339,7 @@ public class GravitationHook implements IXposedHookLoadPackage {
         if (s == null) {
             s = new LauncherState();
             STATES.put(activity, s);
+            GLog.i(TAG, "created LauncherState for " + activity.getClass().getName());
         }
         return s;
     }
@@ -217,28 +377,43 @@ public class GravitationHook implements IXposedHookLoadPackage {
                 @Override
                 public void onShake() {
                     Activity a = activityRef != null ? activityRef.get() : null;
-                    if (a == null) return;
+                    if (a == null) {
+                        GLog.e(TAG, "onShake: activity ref is null");
+                        return;
+                    }
+                    GLog.i(TAG, "onShake callback -> toggling on UI thread");
                     try {
                         a.runOnUiThread(toggleRunnable);
                     } catch (Throwable t) {
-                        // fallback
+                        GLog.e(TAG, "runOnUiThread failed, toggling directly", t);
                         toggle();
                     }
                 }
             });
             initialized = true;
-            XposedBridge.log(TAG + "state initialized for " + activity.getClass().getName());
+            GLog.i(TAG, "state initialized for " + activity.getClass().getName() + " sensorManager=" + (sensorManager != null));
         }
 
         synchronized void onResume(Activity activity) {
             if (!initialized) onCreate(activity);
+            if (activityRef == null || activityRef.get() != activity) {
+                activityRef = new WeakReference<>(activity);
+            }
             if (shakeDetector != null && sensorManager != null) {
                 shakeDetector.register(sensorManager);
             }
             if (gravityEngine != null) gravityEngine.onResume();
+            // pre-scan for diagnostics
+            try {
+                List<View> targets = collectTargets(activity);
+                GLog.i(TAG, "onResume pre-scan targets=" + targets.size());
+            } catch (Throwable t) {
+                GLog.e(TAG, "onResume pre-scan failed", t);
+            }
         }
 
         synchronized void onPause() {
+            GLog.i(TAG, "onPause: unregistering sensors and restoring");
             if (shakeDetector != null && sensorManager != null) {
                 shakeDetector.unregister(sensorManager);
             }
@@ -246,6 +421,7 @@ public class GravitationHook implements IXposedHookLoadPackage {
         }
 
         synchronized void onDestroy() {
+            GLog.i(TAG, "onDestroy: cleanup");
             if (shakeDetector != null && sensorManager != null) {
                 shakeDetector.unregister(sensorManager);
             }
@@ -255,17 +431,65 @@ public class GravitationHook implements IXposedHookLoadPackage {
 
         synchronized void toggle() {
             Activity activity = activityRef != null ? activityRef.get() : null;
-            if (activity == null || gravityEngine == null) return;
+            if (activity == null || gravityEngine == null) {
+                GLog.e(TAG, "toggle: activity/engine missing");
+                return;
+            }
             try {
                 if (gravityEngine.isActive()) {
+                    GLog.i(TAG, "toggle -> deactivate/restore");
                     gravityEngine.deactivateAndRestore();
                 } else {
                     List<View> targets = collectTargets(activity);
+                    GLog.i(TAG, "toggle -> activate, targets=" + targets.size());
+                    if (targets.isEmpty()) {
+                        // Retry once after layout in case views are not ready.
+                        retryCollectAndActivate(activity, 1);
+                        return;
+                    }
                     gravityEngine.setTargets(targets);
                     gravityEngine.activate();
                 }
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "toggle error: " + t);
+                GLog.e(TAG, "toggle error", t);
+            }
+        }
+
+        private void retryCollectAndActivate(final Activity activity, final int attempt) {
+            try {
+                final View root = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
+                if (root == null) {
+                    GLog.e(TAG, "retryCollect: root is null");
+                    return;
+                }
+                GLog.i(TAG, "retryCollectAndActivate attempt=" + attempt);
+                root.postDelayed(new Runnable() {
+                    @Override
+                    public void run() {
+                        synchronized (LauncherState.this) {
+                            try {
+                                if (gravityEngine == null || gravityEngine.isActive()) return;
+                                List<View> targets = collectTargets(activity);
+                                GLog.i(TAG, "retryCollect result targets=" + targets.size() + " attempt=" + attempt);
+                                if (targets.isEmpty() && attempt < 4) {
+                                    retryCollectAndActivate(activity, attempt + 1);
+                                    return;
+                                }
+                                if (!targets.isEmpty()) {
+                                    gravityEngine.setTargets(targets);
+                                    gravityEngine.activate();
+                                } else {
+                                    GLog.e(TAG, "no targets found after retries; dumping view hints");
+                                    dumpViewHints(root);
+                                }
+                            } catch (Throwable t) {
+                                GLog.e(TAG, "retryCollect run failed", t);
+                            }
+                        }
+                    }
+                }, 350L * attempt);
+            } catch (Throwable t) {
+                GLog.e(TAG, "retryCollectAndActivate failed", t);
             }
         }
 
@@ -275,7 +499,6 @@ public class GravitationHook implements IXposedHookLoadPackage {
                 View root = activity.getWindow() != null ? activity.getWindow().getDecorView() : null;
                 if (root == null) return targets;
 
-                // Prefer explicit containers first.
                 List<View> workspaces = findViewsByClassNames(root, WORKSPACE_CLASSES);
                 List<View> hotseats = findViewsByClassNames(root, HOTSEAT_CLASSES);
                 List<View> qsbs = findViewsByClassNames(root, QSB_CONTAINER_CLASSES);
@@ -285,32 +508,31 @@ public class GravitationHook implements IXposedHookLoadPackage {
                         collectMovableItems(ws, targets);
                     }
                 } else {
-                    // fallback: scan whole root
                     collectMovableItems(root, targets);
                 }
 
-                // Ensure hotseat items are included (they are usually inside workspace tree too, but be safe)
                 for (View hs : hotseats) {
                     collectMovableItems(hs, targets);
                 }
 
-                // Include QSB/top container itself if present (panel "Samoe vazhnoe" / At a Glance / search bar)
                 for (View qsb : qsbs) {
                     if (qsb != null && !containsView(targets, qsb) && !isDescendantOfAny(qsb, targets)) {
                         targets.add(qsb);
                     }
                 }
 
-                // Add a top-level "important panel" fallback: first-page top container / smartspace-like views
                 collectTopPanelFallback(root, targets);
 
+                // Absolute fallback for crDroid/AOSP variants: collect direct children of CellLayout pages.
+                collectCellLayoutChildren(root, targets);
+
                 dedupe(targets);
-                XposedBridge.log(TAG + "collected targets=" + targets.size()
+                GLog.i(TAG, "collectTargets: total=" + targets.size()
                         + " workspaces=" + workspaces.size()
                         + " hotseats=" + hotseats.size()
                         + " qsb=" + qsbs.size());
             } catch (Throwable t) {
-                XposedBridge.log(TAG + "collectTargets error: " + t);
+                GLog.e(TAG, "collectTargets error", t);
             }
             return targets;
         }
@@ -319,11 +541,10 @@ public class GravitationHook implements IXposedHookLoadPackage {
             if (root == null) return;
             try {
                 if (isMovableItem(root)) {
-                    // Don't collect items inside an AppWidgetHostView/QSB container twice
                     if (!isDescendantOfAny(root, out)) {
                         out.add(root);
                     }
-                    return; // do not traverse inside movable leaf/container item
+                    return;
                 }
                 if (root instanceof ViewGroup) {
                     ViewGroup vg = (ViewGroup) root;
@@ -333,30 +554,30 @@ public class GravitationHook implements IXposedHookLoadPackage {
                         collectMovableItems(child, out);
                     }
                 }
-            } catch (Throwable t) {
-                // ignore per-node failure
+            } catch (Throwable ignored) {
             }
         }
 
         private boolean isMovableItem(View v) {
             if (v == null) return false;
             try {
-                // App widgets (includes LauncherAppWidgetHostView and QSB widget host)
                 if (isInstanceOfAny(v, new String[]{
                         "android.appwidget.AppWidgetHostView",
                         "com.android.launcher3.widget.LauncherAppWidgetHostView",
-                        "com.android.launcher3.qsb.QsbWidgetHostView"
+                        "com.android.launcher3.qsb.QsbWidgetHostView",
+                        "com.android.launcher3.BubbleTextView",
+                        "com.android.launcher3.folder.FolderIcon",
+                        "com.android.launcher3.uioverrides.PredictedAppIcon"
                 })) return true;
-
-                // Icons / folder icons
-                if (isInstanceOfAny(v, ITEM_CLASS_NAMES)) return true;
 
                 String name = v.getClass().getName();
                 if (name.endsWith(".BubbleTextView")) return true;
+                if (name.endsWith(".DoubleShadowBubbleTextView")) return true;
                 if (name.endsWith(".FolderIcon")) return true;
                 if (name.contains("LauncherAppWidgetHostView")) return true;
+                if (name.contains("AppWidgetHostView")) return true;
                 if (name.endsWith(".QsbContainerView")) return true;
-                // Some launchers use DoubleShadowBubbleTextView / etc. covered by endsWith BubbleTextView
+                if (name.contains("PredictedAppIcon")) return true;
             } catch (Throwable ignored) {
             }
             return false;
@@ -364,29 +585,76 @@ public class GravitationHook implements IXposedHookLoadPackage {
 
         private void collectTopPanelFallback(View root, List<View> out) {
             try {
-                // Look for common ids/names used by AOSP/Launcher3/crDroid for the top "important" panel.
                 List<View> candidates = new ArrayList<>();
-                findViewsByNameContains(root, "qsb", candidates);
-                findViewsByNameContains(root, "smartspace", candidates);
-                findViewsByNameContains(root, "workspace_top", candidates);
-                findViewsByNameContains(root, "at_a_glance", candidates);
+                for (String hint : TOP_PANEL_NAME_HINTS) {
+                    findViewsByNameContains(root, hint, candidates);
+                }
                 for (View v : candidates) {
                     if (v == null) continue;
-                    if (!(v instanceof ViewGroup)) continue;
+                    if (!(v instanceof ViewGroup) && !(isMovableItem(v))) continue;
                     String cls = v.getClass().getName();
-                    // Avoid giant containers like Workspace itself
-                    if (cls.contains("Workspace") || cls.contains("LauncherRootView")) continue;
+                    if (cls.contains("Workspace") || cls.contains("LauncherRootView") || cls.contains("DragLayer")) continue;
                     if (isDescendantOfAny(v, out) || containsView(out, v)) continue;
-                    // Only accept reasonably sized top panel candidates
-                    if (v.getHeight() > 0 && v.getWidth() > 0) {
-                        // keep it as a panel candidate; include if class hints match
-                        if (cls.toLowerCase().contains("qsb") || cls.toLowerCase().contains("smartspace")
-                                || cls.toLowerCase().contains("search") || cls.toLowerCase().contains("glance")) {
-                            out.add(v);
+                    if (v.getWidth() <= 0 || v.getHeight() <= 0) continue;
+                    // Avoid collecting deep inner tiny views; prefer containers/widgets.
+                    if (v instanceof ViewGroup || cls.toLowerCase().contains("widget") || cls.toLowerCase().contains("qsb") || cls.toLowerCase().contains("smartspace")) {
+                        out.add(v);
+                    }
+                }
+            } catch (Throwable ignored) {
+            }
+        }
+
+        private void collectCellLayoutChildren(View root, List<View> out) {
+            try {
+                List<View> cellLayouts = findViewsByClassNames(root, new String[]{"com.android.launcher3.CellLayout"});
+                for (View cl : cellLayouts) {
+                    if (!(cl instanceof ViewGroup)) continue;
+                    collectMovableItems(cl, out);
+                    // Also try shortcut-and-widget container children
+                    ViewGroup vg = (ViewGroup) cl;
+                    for (int i = 0; i < vg.getChildCount(); i++) {
+                        View child = vg.getChildAt(i);
+                        if (child instanceof ViewGroup) {
+                            collectMovableItems(child, out);
                         }
                     }
                 }
             } catch (Throwable ignored) {
+            }
+        }
+
+        private void dumpViewHints(View root) {
+            try {
+                final int[] count = new int[]{0};
+                dumpViewHintsRecursive(root, 0, count);
+            } catch (Throwable t) {
+                GLog.e(TAG, "dumpViewHints failed", t);
+            }
+        }
+
+        private void dumpViewHintsRecursive(View v, int depth, int[] count) {
+            if (v == null || count[0] > 120 || depth > 12) return;
+            String name = v.getClass().getName();
+            String id = "";
+            try {
+                if (v.getId() != View.NO_ID && v.getResources() != null) {
+                    id = v.getResources().getResourceEntryName(v.getId());
+                }
+            } catch (Throwable ignored) {
+            }
+            String lower = (name + " " + id).toLowerCase();
+            if (lower.contains("workspace") || lower.contains("hotseat") || lower.contains("qsb") || lower.contains("smartspace")
+                    || lower.contains("bubble") || lower.contains("widget") || lower.contains("celllayout") || lower.contains("launcher")) {
+                GLog.d(TAG, "viewHint d=" + depth + " " + name + " id=" + id + " wh=" + v.getWidth() + "x" + v.getHeight());
+                count[0]++;
+            }
+            if (v instanceof ViewGroup) {
+                ViewGroup vg = (ViewGroup) v;
+                for (int i = 0; i < vg.getChildCount(); i++) {
+                    dumpViewHintsRecursive(vg.getChildAt(i), depth + 1, count);
+                    if (count[0] > 120) return;
+                }
             }
         }
 
@@ -437,17 +705,28 @@ public class GravitationHook implements IXposedHookLoadPackage {
         }
 
         private boolean isInstanceOfAny(View v, String[] classNames) {
+            String actual = null;
             for (String cn : classNames) {
                 try {
                     Class<?> cls = XposedHelpers.findClassIfExists(cn, v.getContext().getClassLoader());
                     if (cls != null && cls.isInstance(v)) return true;
                 } catch (Throwable ignored) {
                 }
-                // fallback by name to avoid classloader mismatch
                 try {
-                    if (v.getClass().getName().equals(cn)) return true;
+                    if (actual == null) actual = v.getClass().getName();
+                    if (actual.equals(cn)) return true;
                 } catch (Throwable ignored) {
                 }
+            }
+            // Heuristic: any AppWidgetHostView is a widget container
+            try {
+                if (actual == null) actual = v.getClass().getName();
+                if (actual.contains("AppWidgetHostView")) {
+                    for (String cn : classNames) {
+                        if (cn.contains("AppWidgetHostView") || cn.contains("Widget")) return true;
+                    }
+                }
+            } catch (Throwable ignored) {
             }
             return false;
         }
@@ -476,7 +755,6 @@ public class GravitationHook implements IXposedHookLoadPackage {
             for (View v : list) {
                 if (v == null) continue;
                 if (!containsView(unique, v) && !isDescendantOfAny(v, unique)) {
-                    // also remove any existing descendants of v
                     for (int i = unique.size() - 1; i >= 0; i--) {
                         if (isDescendantOf(unique.get(i), v)) {
                             unique.remove(i);
